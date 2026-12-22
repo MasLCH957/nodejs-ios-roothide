@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 110
     env:
       NODE_REF: ${{ github.event.inputs.node_ref || 'v26.15.1' }}
-      IOS_MIN: "15.0"
+      IOS_MIN: "16.5" # Mas's device: iPhone 13 Pro Max on iOS 16.5
     steps:
       - uses: actions/checkout@v4
 
