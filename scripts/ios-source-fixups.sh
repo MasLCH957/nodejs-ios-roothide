@@ -115,10 +115,9 @@ def patch(path, anchor, inject):
 
 # (A) build_config.h: enable the pthread-JIT-write-protect macro on iOS device too.
 patch("deps/v8/src/base/build_config.h",
-'''#if defined(V8_HOST_ARCH_ARM64) && \\
-    (defined(V8_OS_MACOS) || (defined(V8_OS_IOS) && TARGET_OS_SIMULATOR))
+'''#if defined(V8_HOST_ARCH_ARM64) && defined(V8_OS_MACOS)
 #define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1''',
-'''#if defined(V8_HOST_ARCH_ARM64) && \\
+'''#if defined(V8_HOST_ARCH_ARM64) && \
     (defined(V8_OS_MACOS) || defined(V8_OS_IOS))
 #define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1''')
 
@@ -207,77 +206,49 @@ patch("deps/v8/src/heap/code-range.cc",
 '''#include "src/utils/allocation.h"
 #include "src/base/platform/platform.h"''')
 
-# (D) code-range.cc: on iOS skip the macOS-only RWX code-range setup (iOS rejects
-# RWX and CHECK_EQ(reserved_area,0) may not hold) and instead register the bounded
-# code region for the mprotect flip. Committed code pages start RW.
-patch("deps/v8/src/heap/code-range.cc",
-'''  if (V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT &&
-      params.jit == JitPermission::kMapAsJittable) {''',
-'''#if !defined(V8_OS_IOS)
-  if (V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT &&
-      params.jit == JitPermission::kMapAsJittable) {''')
-
+# (D) code-range.cc: Node 26 already skips the RWX pre-commit on iOS
+# (#if !defined(V8_OS_WIN) && !defined(V8_OS_IOS)); register the bounded code
+# region for the mprotect flip before InitReservation returns.
 patch("deps/v8/src/heap/code-range.cc",
 '''    if (!params.page_allocator->DiscardSystemPages(base, size)) return false;
   }
+#endif  // !defined(V8_OS_WIN)
+
   return true;
 }''',
 '''    if (!params.page_allocator->DiscardSystemPages(base, size)) return false;
   }
-#else
+#endif  // !defined(V8_OS_WIN)
+#if defined(V8_OS_IOS)
   ::v8::base::RegisterJitRange(
       reinterpret_cast<void*>(page_allocator_->begin()),
       page_allocator_->size());
 #endif
+
   return true;
 }''')
 
-# (E) wasm-code-manager.cc: WASM has its OWN code space (separate from the JS
-# code range), committed via WasmCodeManager::Commit with kReadWriteExecute. On
-# iOS that RWX request is silently downgraded to RW, so WASM code is never
-# executable -> its jump table faults on the first call (observed on-device:
-# EXC_BAD_ACCESS code=2 executing a RW WASM jump-table page, right after
-# WebAssembly.Module compiles). WASM code writes already go through
-# RwxMemoryWriteScope -> base::SetJitWriteProtected (same chain the JS JIT uses),
-# so the ONLY missing piece is that the WASM region isn't in the flip's range
-# set. Fix: commit the WASM region RW (not the downgraded RWX) and register it,
-# so the same mprotect W^X flip toggles it RW<->RX exactly like the JS range.
-#
-# (E1) request kReadWrite on iOS instead of kReadWriteExecute.
+# (E) wasm-code-manager.cc: WASM has its OWN code space, committed in
+# WasmCodeManager::Commit via RecommitPages(kReadWriteExecute). On iOS that RWX
+# request is silently downgraded to RW, so WASM code is never executable.
+# Commit RW on iOS and register the region with the same mprotect W^X flip.
 patch("deps/v8/src/wasm/wasm-code-manager.cc",
-'''  // Allocate with RWX permissions; this will be restricted via PKU if
-  // available and enabled.
-  PageAllocator::Permission permission = PageAllocator::kReadWriteExecute;''',
-'''  // Allocate with RWX permissions; this will be restricted via PKU if
-  // available and enabled.
-#if defined(V8_OS_IOS)
-  // iOS enforces W^X even for dynamic-codesigning processes: an RWX request is
-  // silently downgraded to RW, so WASM code would never become executable.
-  // Commit RW and register the region (below) with the same mprotect W^X flip
-  // the JS code range uses.
-  PageAllocator::Permission permission = PageAllocator::kReadWrite;
+'''  bool success = GetPageAllocator()->RecommitPages(
+      reinterpret_cast<void*>(region.begin()), region.size(),
+      PageAllocator::kReadWriteExecute);''',
+'''#if defined(V8_OS_IOS)
+  bool success = GetPageAllocator()->RecommitPages(
+      reinterpret_cast<void*>(region.begin()), region.size(),
+      PageAllocator::kReadWrite);
+  if (success) {
+    ::v8::base::RegisterJitRange(reinterpret_cast<void*>(region.begin()),
+                                 region.size());
+  }
 #else
-  PageAllocator::Permission permission = PageAllocator::kReadWriteExecute;
+  bool success = GetPageAllocator()->RecommitPages(
+      reinterpret_cast<void*>(region.begin()), region.size(),
+      PageAllocator::kReadWriteExecute);
 #endif''')
-
-# (E2) after the (non-PKU) commit succeeds, register the WASM region for the flip.
-patch("deps/v8/src/wasm/wasm-code-manager.cc",
-'''    success = SetPermissions(GetPlatformPageAllocator(), region.begin(),
-                             region.size(), permission);
-  }
-
-  if (V8_UNLIKELY(!success)) {''',
-'''    success = SetPermissions(GetPlatformPageAllocator(), region.begin(),
-                             region.size(), permission);
-#if defined(V8_OS_IOS)
-    if (success) {
-      ::v8::base::RegisterJitRange(reinterpret_cast<void*>(region.begin()),
-                                   region.size());
-    }
-#endif
-  }
-
-  if (V8_UNLIKELY(!success)) {''')
 
 # (F) backing-store.cc: iOS refuses V8's multi-GB WASM guard-region reservation
 # (kFullGuardSize64 = 32GB / kFullGuardSize32 = 10GB), so WebAssembly.Memory can't
@@ -287,18 +258,20 @@ patch("deps/v8/src/wasm/wasm-code-manager.cc",
 # (explicit bounds checks in codegen) and --wasm-max-mem-pages=<cap> (so an unbounded
 # memory reserves the cap, not 4GB).
 patch("deps/v8/src/objects/backing-store.cc",
-'''  bool guards = trap_handler::IsTrapHandlerEnabled() &&
-                (wasm_memory == WasmMemoryFlag::kWasmMemory32 ||
-                 (is_wasm_memory64 && v8_flags.wasm_memory64_trap_handling));''',
+'''  bool has_guard_regions =
+      trap_handler::IsTrapHandlerEnabled() &&
+      (wasm_memory == WasmMemoryFlag::kWasmMemory32 ||
+       (is_wasm_memory64 && v8_flags.wasm_memory64_trap_handling));''',
 '''#if defined(V8_OS_IOS)
   // iOS refuses the multi-GB guard-region reservation; disable guard regions so a
   // WASM memory reserves only its byte capacity. Run with --wasm-enforce-bounds-checks
   // so codegen emits explicit bounds checks instead of relying on the (absent) guard.
-  bool guards = false;
+  bool has_guard_regions = false;
 #else
-  bool guards = trap_handler::IsTrapHandlerEnabled() &&
-                (wasm_memory == WasmMemoryFlag::kWasmMemory32 ||
-                 (is_wasm_memory64 && v8_flags.wasm_memory64_trap_handling));
+  bool has_guard_regions =
+      trap_handler::IsTrapHandlerEnabled() &&
+      (wasm_memory == WasmMemoryFlag::kWasmMemory32 ||
+       (is_wasm_memory64 && v8_flags.wasm_memory64_trap_handling));
 #endif''')
 
 print("fixup: iOS full-JIT via mprotect W^X + WASM guard-region off (multi-range flip; JS+WASM code regions; backing-store; build_config/platform.h/platform-darwin/code-range/wasm-code-manager/backing-store)")
