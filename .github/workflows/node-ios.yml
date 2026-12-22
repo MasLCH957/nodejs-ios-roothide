@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14 # arm64 host: same CPU as target (iOS arm64), different OS/sysroot
+    runs-on: macos-15 # arm64 host: same CPU as target (iOS arm64), different OS/sysroot (macos-14 retired 2026-11-02)
     timeout-minutes: 110
     env:
       NODE_REF: ${{ github.event.inputs.node_ref || 'v26.15.1' }}
