@@ -30,7 +30,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15 # arm64 host: same CPU as target (iOS arm64), different OS/sysroot (macos-14 retired 2026-11-02)
-    timeout-minutes: 110
+    timeout-minutes: 330 # Run #5 hit the old 110m cap mid-V8-compile and lost its ccache
     env:
       NODE_REF: ${{ github.event.inputs.node_ref || 'v26.15.1' }}
       IOS_MIN: "16.5" # Mas's device: iPhone 13 Pro Max on iOS 16.5
@@ -52,6 +52,7 @@ jobs:
           sysctl -n hw.ncpu
           brew list ldid >/dev/null 2>&1 || brew install ldid
           brew list ccache >/dev/null 2>&1 || brew install ccache
+          brew list coreutils >/dev/null 2>&1 || brew install coreutils # gtimeout for chunked build
 
       - name: ccache
         uses: actions/cache@v4
@@ -124,11 +125,41 @@ jobs:
             $JITLESS_OPT
           echo "=== configure done ==="
 
+      # Chunked build: Run #5 (2026-12-22) was timeout-cancelled at 110m still compiling
+      # host V8, and the ccache post-step was skipped, losing all progress. So: build in a
+      # timed first chunk, explicitly save ccache, then finish. Even if a later run dies,
+      # the saved cache survives.
+      - name: Build (part 1, timed chunk)
+        working-directory: node-src
+        run: |
+          set -uxo pipefail
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE=3G
+          ccache -z >/dev/null 2>&1 || true
+          set +e
+          gtimeout 5400 make -j2 2>&1 | tee build1.log
+          rc=${PIPESTATUS[0]}
+          echo "part1 make rc=$rc (124 = chunk timeout, expected on cold cache)"
+          ccache -s 2>/dev/null | head -20 || true
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+            echo "=== BUILD FAILED — error lines ==="
+            grep -nE "error:|fatal error|Error [0-9]|\*\*\* |ld: |Undefined symbols|clang: error" build1.log | tail -60
+            exit 1
+          fi
+
+      - name: Save ccache (mid-build)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-node-ios-${{ env.NODE_REF }}-${{ github.run_id }}-part1
+
       - name: Build
         working-directory: node-src
         run: |
           set -uxo pipefail
           export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE=3G
           echo "cores: ncpu=$(sysctl -n hw.ncpu) logical=$(sysctl -n hw.logicalcpu)"
           ccache -z >/dev/null 2>&1 || true
           # tee: stream progress live to the Actions log AND keep the full log for error extraction.
