@@ -277,6 +277,69 @@ patch("deps/v8/src/objects/backing-store.cc",
 print("fixup: iOS full-JIT via mprotect W^X + WASM guard-region off (multi-range flip; JS+WASM code regions; backing-store; build_config/platform.h/platform-darwin/code-range/wasm-code-manager/backing-store)")
 PY
 
+# --- std::to_chars is iOS 16.3+ in libc++; deployment target is iOS 15 ---
+# Node 26 uses it in src/json_utils.h and V8's profiler output-stream-writer.h.
+# Replace with snprintf/to_string equivalents (valid on host tools too).
+python3 - <<'PYEOF'
+def patch(path, anchor, inject):
+    s = open(path).read()
+    if anchor not in s:
+        raise SystemExit("anchor NOT found in " + path + " :: " + repr(anchor[:70]))
+    open(path, "w").write(s.replace(anchor, inject, 1))
+
+patch("src/json_utils.h",
+"""#include <charconv>""",
+"""#include <cstdio>""")
+
+patch("src/json_utils.h",
+"""      char buffer[128];
+      std::to_chars_result result;
+      if constexpr (std::is_floating_point_v<T>) {
+        result = std::to_chars(buffer,
+                               buffer + sizeof(buffer),
+                               number,
+                               std::chars_format::general,
+                               6);
+      } else {
+        result = std::to_chars(buffer, buffer + sizeof(buffer), number);
+      }
+      string_out_->append(buffer, result.ptr);""",
+"""      char buffer[128];
+      if constexpr (std::is_floating_point_v<T>) {
+        int len = std::snprintf(buffer, sizeof(buffer), "%.6g",
+                                static_cast<double>(number));
+        string_out_->append(buffer, buffer + len);
+      } else {
+        *string_out_ += std::to_string(number);
+      }""")
+
+patch("deps/v8/src/profiler/output-stream-writer.h",
+"""  template <typename T>
+  void AddNumber(T n) {
+    std::to_chars_result result =
+        std::to_chars(chunk_.begin() + chunk_pos_, chunk_.end(), n);
+    if (V8_LIKELY(result.ec == std::errc{})) {
+      chunk_pos_ = static_cast<int>(result.ptr - chunk_.begin());
+      MaybeWriteChunk();
+    } else {
+      // Expected to be the only possible reason for `to_chars` to fail.
+      CHECK(result.ec == std::errc::value_too_large);
+      // Write the current chunk and try again if we haven't already.
+      CHECK_WITH_MSG(chunk_pos_ > 0,
+                     "Chunk size insufficient to serialize number");
+      WriteChunk();
+      AddNumber(n);
+    }
+  }""",
+"""  template <typename T>
+  void AddNumber(T n) {
+    // std::to_chars is iOS 16.3+ in libc++; deployment target is iOS 15.
+    std::string str = std::to_string(n);
+    AddString(str.c_str());
+  }""")
+print("fixup: std::to_chars replaced for iOS 15 deployment target")
+PYEOF
+
 # --- c-ares ---
 # Node's cares.gyp uses config/darwin for both mac and ios, but the iOS SDK does NOT
 # ship <sys/random.h> (it has arc4random_buf instead). Undef the header macro so
